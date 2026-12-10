@@ -120,22 +120,20 @@ class LLMModel:
 
     def generate(self, prompt: str, kwargs: dict) -> Iterator[StreamDelta]:
         """Stream commons-typed deltas (answer vs thinking), then a terminal marker."""
+        return _guarded_iter(self._guard, self._source(prompt, kwargs))
+
+    def _source(self, prompt: str, kwargs: dict) -> Iterator[StreamDelta]:
         self._ensure_loaded()
         has_proto = hasattr(self._core, "llm_generate_stream_proto")
         prefer_legacy = bool(getattr(self._core, "prefer_legacy_generate", False))
-        needs_proto = bool(kwargs.get("structured_schema"))
-        if needs_proto and not prefer_legacy:
-            if not has_proto:
-                raise SDKException.not_implemented(
-                    "structured_output requires llm_generate_stream_proto "
-                    "(commons owns schema→GBNF); this native/_core build has no proto stream"
-                )
-            source = self._iter_proto(prompt, kwargs)
-        elif has_proto and not prefer_legacy:
-            source = self._iter_proto(prompt, kwargs)
-        else:
-            source = self._iter_legacy(prompt, kwargs)
-        return _guarded_iter(self._guard, source)
+        if kwargs.get("structured_schema") and not prefer_legacy and not has_proto:
+            raise SDKException.not_implemented(
+                "structured_output requires llm_generate_stream_proto "
+                "(commons owns schema→GBNF); this native/_core build has no proto stream"
+            )
+        if has_proto and not prefer_legacy:
+            return self._iter_proto(prompt, kwargs)
+        return self._iter_legacy(prompt, kwargs)
 
     def agenerate(self, prompt: str, kwargs: dict) -> AsyncIterator[StreamDelta]:
         """Async twin of :meth:`generate`."""
@@ -143,6 +141,7 @@ class LLMModel:
 
         async def _agen() -> AsyncIterator[StreamDelta]:
             # Drive the sync generator off-loop so cancel still reaches the native call.
+            source = self._source(prompt, kwargs)
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
             _DONE = object()
@@ -151,7 +150,7 @@ class LLMModel:
 
             def worker() -> None:
                 try:
-                    for delta in self.generate(prompt, kwargs):
+                    for delta in source:
                         loop.call_soon_threadsafe(queue.put_nowait, delta)
                     loop.call_soon_threadsafe(queue.put_nowait, _DONE)
                 except BaseException as exc:  # noqa: BLE001
@@ -159,7 +158,18 @@ class LLMModel:
                     loop.call_soon_threadsafe(queue.put_nowait, _ERR)
 
             thread = threading.Thread(target=worker, name="ra-llm-agen", daemon=True)
-            thread.start()
+            # The consumer owns cancellation, so it must own the guard too.
+            self._guard.acquire()
+            try:
+                thread.start()
+            except BaseException:
+                self._guard.release()
+                raise
+
+            def join_and_release() -> None:
+                thread.join()
+                self._guard.release()
+
             try:
                 while True:
                     item = await queue.get()
@@ -169,8 +179,12 @@ class LLMModel:
                         raise error[0]
                     yield item  # type: ignore[misc]
             finally:
-                self.cancel()
-                await asyncio.shield(loop.run_in_executor(None, thread.join))
+                try:
+                    self.cancel()
+                finally:
+                    # Keep the guard until native work exits, even if the consumer
+                    # is itself cancelled while awaiting cleanup.
+                    await asyncio.shield(loop.run_in_executor(None, join_and_release))
 
         return _agen()
 
